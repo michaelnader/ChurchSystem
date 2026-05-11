@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+
+.env
+.env.*
+!.env.example
+
+*.log
+
+.claude/
+.frontend-git-backup/
+.server-git-backup/

@@ -1,0 +1,376 @@
+# Church Booking System — Production Readiness Audit
+
+## Architecture Overview
+
+| Layer | Tech | Notes |
+|-------|------|-------|
+| Frontend | React 18 + Vite + TypeScript | Tailwind CSS, Radix UI, Framer Motion |
+| Backend | Express.js (Node) | REST API, no TypeScript |
+| Database | MongoDB (Mongoose 8) | Local instance, no replica set |
+| Auth | JWT (jsonwebtoken + bcryptjs) | Bearer token, 7d expiry |
+
+```mermaid
+graph TD
+    A["React SPA (Vite)"] -->|REST API| B["Express Server :5000"]
+    B --> C["MongoDB"]
+    B --> D["JWT Auth Middleware"]
+    B --> E["Cleanup Cron (setInterval)"]
+```
+
+---
+
+## 1. System Audit — Critical Findings
+
+### 🔴 Critical Issues
+
+#### 1.1 Race Condition in Overlap Prevention
+**File**: [reservationController.js](file:///d:/Church%20System%202026/Backend/Server/controllers/reservationController.js#L47-L68)
+
+The overlap check uses a **read-then-write** pattern with no locking or atomic operation:
+
+```javascript
+// Step 1: Read existing reservations
+const existingReservations = await Reservation.find({ ... });
+// Step 2: Check overlap in JS
+for (let reservation of existingReservations) { ... }
+// Step 3: Create the new reservation
+const reservation = await Reservation.create({ ... });
+```
+
+**Problem**: Between Step 1 and Step 3, another request can insert a conflicting reservation. This is a classic TOCTOU (Time-of-Check to Time-of-Use) race condition — two users booking the same slot simultaneously can **both succeed**.
+
+#### 1.2 No Database Index for Overlap Queries
+**File**: [Reservation.js](file:///d:/Church%20System%202026/Backend/Server/models/Reservation.js)
+
+The overlap query searches by `room + date + status` but there is **no compound index**. This causes:
+- Full collection scans on every booking
+- Slower performance as data grows
+- No database-level protection against duplicates
+
+#### 1.3 Permanent Reservations Not Checked During Creation
+**File**: [reservationController.js](file:///d:/Church%20System%202026/Backend/Server/controllers/reservationController.js#L47-L54)
+
+When creating a **one-time** reservation, the overlap check only queries by date range — it does **not** check against `isPermanent` reservations that recur on the same day of the week. Only [getAvailableRooms](file:///d:/Church%20System%202026/Backend/Server/controllers/roomController.js#49-124) in [roomController.js](file:///d:/Church%20System%202026/Backend/Server/controllers/roomController.js) checks recurring reservations. This means:
+
+- User sees room as "unavailable" → goes back → selects slightly different time → creates reservation → **overlap with permanent booking is not caught** by the creation endpoint.
+
+#### 1.4 Date Mutation Bug
+**File**: [reservationController.js](file:///d:/Church%20System%202026/Backend/Server/controllers/reservationController.js#L42-L44)
+
+```javascript
+const reservationDate = new Date(date);
+const startOfDay = new Date(reservationDate.setHours(0, 0, 0, 0));
+const endOfDay = new Date(reservationDate.setHours(23, 59, 59, 999));
+```
+
+`setHours` **mutates** `reservationDate` in place, so by line 44, `reservationDate` has been changed to `23:59:59.999`. This mutated value is then saved to the database on line 96 (`date: reservationDate`). Every reservation is stored as **11:59 PM** on the selected date instead of the start of day. This can cause inconsistent date comparisons.
+
+#### 1.5 CORS Wide Open
+**File**: [server.js](file:///d:/Church%20System%202026/Backend/Server/server.js#L29)
+
+```javascript
+app.use(cors()); // Allows ALL origins
+```
+
+Any website can make authenticated API requests on behalf of your users.
+
+#### 1.6 Weak JWT Secret
+**File**: [.env](file:///d:/Church%20System%202026/Backend/Server/.env#L5)
+
+```
+JWT_SECRET=xxxxx
+```
+
+A 5-character secret is trivially brute-forceable. Tokens can be forged.
+
+#### 1.7 Hardcoded Seed Admin Password
+**File**: [seedAdmin.js](file:///d:/Church%20System%202026/Backend/Server/seedAdmin.js#L14)
+
+```javascript
+const adminPassword = '12345678';
+```
+
+This is logged to console and would be the same on every deployment.
+
+---
+
+### 🟡 Important Issues
+
+#### 1.8 No Admin Check on Reservation Status Update
+**File**: [reservationRoutes.js](file:///d:/Church%20System%202026/Backend/Server/routes/reservationRoutes.js#L28)
+
+```javascript
+router.patch('/:id/status', protect, updateReservationStatus);
+```
+
+Only [protect](file:///d:/Church%20System%202026/Backend/Server/middleware/authMiddleware.js#5-36) middleware — **no [admin](file:///d:/Church%20System%202026/Backend/Server/middleware/authMiddleware.js#37-45) middleware**. Any authenticated user can approve/reject any reservation.
+
+#### 1.9 Duplicate Registration Endpoints
+There are **two** independent registration flows:
+- `POST /api/auth/register` → [authController.register](file:///d:/Church%20System%202026/Backend/Server/controllers/authController.js#L7) — requires `service`, uses `phone`
+- `POST /api/users/register` → [userController.registerUser](file:///d:/Church%20System%202026/Backend/Server/controllers/userController.js#L17) — **does not** require `service` or `phone`
+
+The `userController` version will fail silently because `service` is required in the User schema but not validated in the controller.
+
+#### 1.10 No Rate Limiting
+No protection against brute-force login attempts or API spam.
+
+#### 1.11 Cleanup Deletes Expired Reservations Permanently
+**File**: [cleanupExpiredReservations.js](file:///d:/Church%20System%202026/Backend/Server/utils/cleanupExpiredReservations.js)
+
+Past reservations are **hard-deleted** every hour. There's no historical record of past bookings for reporting.
+
+#### 1.12 Misleading Confirmation Email Message
+**File**: [ConfirmationPage.tsx](file:///d:/Church%20System%202026/Frontend/src/components/ConfirmationPage.tsx#L219-L223)
+
+The UI says *"A confirmation email has been sent to your inbox"* but **no email system exists**. This will confuse users.
+
+#### 1.13 Hardcoded API URL
+**File**: [api.ts](file:///d:/Church%20System%202026/Frontend/src/config/api.ts#L3)
+
+```typescript
+export const API_BASE_URL = "http://192.168.1.14:5000";
+```
+
+Hardcoded to a local network IP. Must use environment variables for deployment.
+
+#### 1.14 Frontend State via URL Navigation
+The app uses `useState` for routing instead of `react-router`. This means:
+- No URL-based bookmarks / deep links
+- Browser back button doesn't work
+- Refreshing loses all state (current page, reservation data)
+
+#### 1.15 User Deletion Doesn't Clean Up Reservations
+**File**: [userController.js](file:///d:/Church%20System%202026/Backend/Server/controllers/userController.js#L224-L225)
+
+The line `await Reservation.deleteMany({ user: user._id })` is **commented out**. Deleting a user leaves orphaned reservations.
+
+#### 1.16 No Helmet / Security Headers
+No `helmet` middleware for HTTP security headers (XSS, clickjacking, etc.).
+
+#### 1.17 No Input Sanitization
+User input (names, emails) is not sanitized against NoSQL injection or XSS. Mongoose helps somewhat but `$gt`, `$where` operators in JSON bodies could be exploited.
+
+---
+
+### 🟢 Minor / Nice-to-Have
+
+| # | Issue | Location |
+|---|-------|----------|
+| 1.18 | No `TypeScript` on backend — harder to catch bugs | Backend |
+| 1.19 | `console.log` debug statements left in controllers | Multiple controllers |
+| 1.20 | Duplicated [timeToMinutes](file:///d:/Church%20System%202026/Backend/Server/controllers/reservationController.js#4-9) / [hasTimeOverlap](file:///d:/Church%20System%202026/Backend/Server/controllers/roomController.js#11-19) helper functions | [reservationController.js](file:///d:/Church%20System%202026/Backend/Server/controllers/reservationController.js) and [roomController.js](file:///d:/Church%20System%202026/Backend/Server/controllers/roomController.js) |
+| 1.21 | Room `/available` endpoint is unauthenticated | [roomRoutes.js](file:///d:/Church%20System%202026/Backend/Server/routes/roomRoutes.js) |
+| 1.22 | No pagination on [getAllReservations](file:///d:/Church%20System%202026/Backend/Server/controllers/reservationController.js#131-153) / [getUsers](file:///d:/Church%20System%202026/Backend/Server/controllers/userController.js#153-164) | Controllers |
+| 1.23 | No tests (unit, integration, or E2E) | Entire project |
+| 1.24 | Footer says `© 2025` — should be dynamic | [App.tsx](file:///d:/Church%20System%202026/Frontend/src/App.tsx) |
+| 1.25 | [Reservation](file:///d:/Church%20System%202026/Frontend/src/App.tsx#17-28) stores denormalized `userName`, `roomName` — will become stale if user/room is updated | [Reservation.js](file:///d:/Church%20System%202026/Backend/Server/models/Reservation.js) |
+
+---
+
+## 2. Production Readiness Checklist
+
+| Category | Status | Details |
+|----------|--------|---------|
+| **Input Validation** | ⚠️ Partial | Basic null checks exist; no format/range validation for times, dates, email format |
+| **Database Indexes** | ❌ Missing | No indexes on `room+date+status` (critical for overlap queries) |
+| **DB Constraints** | ❌ Missing | No unique compound index to enforce no overlaps at DB level |
+| **Error Handling** | ⚠️ Basic | Try/catch returns generic "Server error" — no structured error codes |
+| **Logging** | ❌ Missing | Only `console.log` — no structured logging (Winston/Pino) |
+| **Monitoring** | ❌ Missing | No health check endpoint, no uptime monitoring |
+| **Backups** | ❌ Missing | No backup strategy for MongoDB |
+| **Admin Controls** | ✅ Exists | User approval, reservation approval, user CRUD |
+| **Auth Security** | ⚠️ Weak | JWT works but weak secret, no refresh tokens, no rate limiting |
+| **HTTPS** | ❌ Missing | HTTP only — tokens sent in plain text |
+| **Environment Config** | ❌ Missing | Hardcoded API URL, no `.env.example`, sensitive data in [.env](file:///d:/Church%20System%202026/Backend/Server/.env) |
+| **Tests** | ❌ None | Zero test files in the project |
+
+---
+
+## 3. Overlap Prevention — Deep Analysis
+
+### Current Implementation
+
+```mermaid
+sequenceDiagram
+    participant U1 as User 1
+    participant U2 as User 2
+    participant API as Express API
+    participant DB as MongoDB
+
+    U1->>API: POST /reservations (Room A, 10-12)
+    U2->>API: POST /reservations (Room A, 11-13)
+    API->>DB: find({room: A, date: today, status: !rejected})
+    DB-->>API: [] (empty)
+    API->>DB: find({room: A, date: today, status: !rejected})
+    DB-->>API: [] (empty)
+    Note over API: Both see no conflicts!
+    API->>DB: create(Room A, 10-12) ✅
+    API->>DB: create(Room A, 11-13) ✅
+    Note over DB: DOUBLE BOOKING! ❌
+```
+
+### Root Causes
+
+| Cause | Severity | Description |
+|-------|----------|-------------|
+| **No DB-level locking** | 🔴 High | `find()` + [create()](file:///d:/Church%20System%202026/Backend/Server/controllers/userController.js#106-152) is not atomic |
+| **No unique compound index** | 🔴 High | DB can't enforce uniqueness constraints on time slots |
+| **Permanent reservations not checked on create** | 🔴 High | Only [getAvailableRooms](file:///d:/Church%20System%202026/Backend/Server/controllers/roomController.js#49-124) checks recurring — [createReservation](file:///d:/Church%20System%202026/Backend/Server/controllers/reservationController.js#21-116) does not |
+| **Date mutation** | 🟡 Medium | Stored date is wrong, could cause comparison failures |
+
+### Recommended Fix
+
+Use MongoDB **findOneAndUpdate with `$setOnInsert`** or **transactions** to make the check-and-create atomic:
+
+```javascript
+// Option A: Use MongoDB transaction (requires replica set)
+const session = await mongoose.startSession();
+session.startTransaction();
+try {
+  const conflicts = await Reservation.find({
+    room, date: {...}, status: { $ne: 'rejected' }
+    // ALSO check isPermanent reservations for same weekday
+  }).session(session);
+
+  if (hasConflicts(conflicts, startTime, endTime)) {
+    await session.abortTransaction();
+    return res.status(409).json({ message: 'Conflict' });
+  }
+
+  await Reservation.create([{...}], { session });
+  await session.commitTransaction();
+} finally {
+  session.endSession();
+}
+```
+
+```javascript
+// Option B: Simpler — optimistic locking with unique index (no replica set needed)
+// Add a compound index that prevents duplicates:
+reservationSchema.index(
+  { room: 1, date: 1, startTime: 1, endTime: 1 },
+  { unique: true, partialFilterExpression: { status: { $ne: 'rejected' } } }
+);
+// Then catch duplicate key errors and return 409
+```
+
+> [!IMPORTANT]
+> **Option B** is strongly recommended for your use case — it's simpler, doesn't require a replica set, and catches duplicates at the database level even if the application logic fails.
+
+---
+
+## 4. Deployment Plan (Free Tier)
+
+### Recommended Architecture
+
+```mermaid
+graph LR
+    A["Users"] -->|HTTPS| B["Vercel / Netlify<br>(Frontend)"]
+    B -->|API calls| C["Render.com<br>(Backend)"]
+    C --> D["MongoDB Atlas<br>(Free M0 Cluster)"]
+```
+
+### Step-by-Step
+
+#### 4.1 Database — MongoDB Atlas (Free)
+- **Service**: [MongoDB Atlas Free Tier (M0)](https://www.mongodb.com/atlas) — 512 MB storage
+- Create a cluster, get connection string
+- Enable IP access list (Render IP or `0.0.0.0/0` for free tier)
+- Enable daily automated backups (Atlas provides free snapshot for M0)
+
+#### 4.2 Backend — Render.com (Free)
+- **Service**: [Render.com Free Web Service](https://render.com)
+- Connect GitHub repo → auto-deploy on push
+- Set environment variables:
+  ```
+  PORT=10000
+  MONGO_URI=mongodb+srv://...
+  JWT_SECRET=<generate 64-char random string>
+  NODE_ENV=production
+  CORS_ORIGIN=https://your-frontend.vercel.app
+  ```
+- Free tier sleeps after 15 min inactivity (spins up in ~30s)
+
+#### 4.3 Frontend — Vercel (Free)
+- **Service**: [Vercel Free Tier](https://vercel.com)
+- Connect GitHub repo → auto-deploy
+- Set environment variable: `VITE_API_BASE_URL=https://your-backend.onrender.com`
+- Update [api.ts](file:///d:/Church%20System%202026/Frontend/src/config/api.ts) to use: `import.meta.env.VITE_API_BASE_URL`
+- Automatic HTTPS, CDN, preview deploys
+
+#### 4.4 Backup Strategy
+| What | How | Frequency |
+|------|-----|-----------|
+| MongoDB data | Atlas automated snapshots | Daily (M0 free tier) |
+| Code | GitHub repository | Every push |
+| Environment variables | Documented in `.env.example` (no secrets) | On change |
+
+#### 4.5 Security Checklist for Deployment
+- [ ] Generate strong JWT secret (≥ 64 chars): `node -e "console.log(require('crypto').randomBytes(64).toString('hex'))"`
+- [ ] Change default admin password after first login
+- [ ] Restrict CORS to frontend domain only
+- [ ] Use HTTPS everywhere (free via Vercel + Render)
+- [ ] Add `helmet` middleware
+- [ ] Remove/replace [.env](file:///d:/Church%20System%202026/Backend/Server/.env) file from Git (add to `.gitignore`)
+- [ ] Add rate limiting (`express-rate-limit`)
+
+---
+
+## 5. Prioritized Implementation Roadmap
+
+### 🔴 Priority 1 — Critical for Launch
+
+| # | Task | Why | Complexity | Files |
+|---|------|-----|------------|-------|
+| P1.1 | **Fix race condition in overlap check** | Prevents double bookings — the core promise of the system | Medium | [reservationController.js](file:///d:/Church%20System%202026/Backend/Server/controllers/reservationController.js), [Reservation.js](file:///d:/Church%20System%202026/Backend/Server/models/Reservation.js) |
+| P1.2 | **Add compound index on Reservation** | Enables DB-level overlap protection + performance | Low | [Reservation.js](file:///d:/Church%20System%202026/Backend/Server/models/Reservation.js) |
+| P1.3 | **Fix date mutation bug** | Reservations stored with wrong date | Low | [reservationController.js](file:///d:/Church%20System%202026/Backend/Server/controllers/reservationController.js) |
+| P1.4 | **Check permanent reservations during creation** | Current create endpoint ignores recurring bookings | Medium | [reservationController.js](file:///d:/Church%20System%202026/Backend/Server/controllers/reservationController.js) |
+| P1.5 | **Add admin middleware to status update route** | Any user can approve/reject reservations | Low | [reservationRoutes.js](file:///d:/Church%20System%202026/Backend/Server/routes/reservationRoutes.js) |
+| P1.6 | **Generate strong JWT secret** | Current secret is trivially forgeable | Low | [.env](file:///d:/Church%20System%202026/Backend/Server/.env) |
+| P1.7 | **Restrict CORS to frontend origin** | Prevents cross-site request abuse | Low | [server.js](file:///d:/Church%20System%202026/Backend/Server/server.js) |
+| P1.8 | **Use environment variable for API URL** | Required for deployment; currently hardcoded to LAN IP | Low | [api.ts](file:///d:/Church%20System%202026/Frontend/src/config/api.ts), [vite.config.ts](file:///d:/Church%20System%202026/Frontend/vite.config.ts) |
+| P1.9 | **Remove fake "email sent" message** | Misleads users into thinking they'll receive an email | Low | [ConfirmationPage.tsx](file:///d:/Church%20System%202026/Frontend/src/components/ConfirmationPage.tsx) |
+| P1.10 | **Change default admin password** | `12345678` is insecure — must change after seed | Low | [seedAdmin.js](file:///d:/Church%20System%202026/Backend/Server/seedAdmin.js) |
+
+### 🟡 Priority 2 — Important But Not Blocking
+
+| # | Task | Why | Complexity | Files |
+|---|------|-----|------------|-------|
+| P2.1 | **Add `helmet` for security headers** | XSS, clickjacking, MIME sniffing protection | Low | [server.js](file:///d:/Church%20System%202026/Backend/Server/server.js) |
+| P2.2 | **Add rate limiting** | Prevents brute-force login and API abuse | Low | [server.js](file:///d:/Church%20System%202026/Backend/Server/server.js) |
+| P2.3 | **Fix/remove duplicate registration endpoint** | `POST /api/users/register` missing required fields | Low | [userRoutes.js](file:///d:/Church%20System%202026/Backend/Server/routes/userRoutes.js), [userController.js](file:///d:/Church%20System%202026/Backend/Server/controllers/userController.js) |
+| P2.4 | **Delete orphaned reservations on user deletion** | Uncomment and activate the cleanup line | Low | [userController.js](file:///d:/Church%20System%202026/Backend/Server/controllers/userController.js) |
+| P2.5 | **Add structured logging** | `console.log` is not suitable for production | Medium | Multiple files |
+| P2.6 | **Add health check endpoint** | Enables monitoring (e.g., UptimeRobot free tier) | Low | [server.js](file:///d:/Church%20System%202026/Backend/Server/server.js) |
+| P2.7 | **Add `.env.example`** | Documents required env vars for new deployments | Low | New file |
+| P2.8 | **Remove `console.log` debug statements from controllers** | Leaks request data in production | Low | Multiple controllers |
+| P2.9 | **Add input sanitization** | Protect against NoSQL injection | Low | [server.js](file:///d:/Church%20System%202026/Backend/Server/server.js) (add `express-mongo-sanitize`) |
+| P2.10 | **Prevent past date bookings** | Users can currently book dates in the past | Low | [reservationController.js](file:///d:/Church%20System%202026/Backend/Server/controllers/reservationController.js) |
+
+### 🟢 Priority 3 — Nice to Have
+
+| # | Task | Why | Complexity |
+|---|------|-----|------------|
+| P3.1 | **Add `react-router` for URL-based navigation** | Enables bookmarks, back button, deep links | High |
+| P3.2 | **Add pagination to reservations/users lists** | Performance as data grows | Medium |
+| P3.3 | **Extract shared helper functions** | [timeToMinutes](file:///d:/Church%20System%202026/Backend/Server/controllers/reservationController.js#4-9) / [hasTimeOverlap](file:///d:/Church%20System%202026/Backend/Server/controllers/roomController.js#11-19) duplicated across 2 files | Low |
+| P3.4 | **Add basic unit tests** | Catch regressions, especially in overlap logic | Medium |
+| P3.5 | **Soft-delete expired reservations** (archive) | Preserves booking history for reporting | Medium |
+| P3.6 | **Add email notifications** (or remove the UI reference) | Users currently see a false "email sent" message | High |
+| P3.7 | **Convert backend to TypeScript** | Type safety for long-term maintenance | High |
+| P3.8 | **Add calendar view for room schedules** | Better UX for seeing room availability visually | High |
+
+---
+
+## Summary
+
+The system has a **solid functional foundation** — authentication, role-based access, room management, and a reservation workflow are all in place. The UI is polished and well-structured.
+
+However, there are **critical gaps** that must be addressed before going live:
+
+> [!CAUTION]
+> The **#1 blocker** is the race condition in overlap prevention. Without fixing this, two users can book the same room at the same time. This is the core promise of a booking system and must work reliably.
+
+The **good news** is that the Priority 1 fixes are mostly **low to medium complexity** — most are 5-20 line changes. You can realistically address all P1 items in **1-2 days of focused work**, and then deploy using the free-tier architecture described above.
